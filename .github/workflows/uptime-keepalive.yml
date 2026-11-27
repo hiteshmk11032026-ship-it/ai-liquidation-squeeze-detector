@@ -1,0 +1,23 @@
+name: Render Uptime Keep-Alive Bot
+
+on:
+  schedule:
+    # Ping Render backend /health every 10 minutes to reduce free-tier idle spin-downs.
+    # Note: GitHub Actions cron may experience slight queueing delays during peak minutes;
+    # pair with UptimeRobot (5m HTTP monitor) for strict 24/7 zero-sleep uptime.
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping-render-health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Ping Render Backend /health
+        env:
+          TARGET_URL: ${{ vars.RENDER_HEALTH_URL || 'https://ai-liquidation-squeeze-detector.onrender.com/health' }}
+        run: |
+          echo "Pinging $TARGET_URL at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          curl -fsSL --retry 3 --retry-delay 5 --max-time 25 "$TARGET_URL"
+          echo ""
+          echo "Health check ping succeeded."
