@@ -1,0 +1,49 @@
+databases:
+  - name: liq-ssd-db
+    databaseName: liq_ssd
+    user: liq_ssd_user
+    plan: free
+
+services:
+  - type: web
+    name: liq-ssd-api
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: DATABASE_URL
+        fromDatabase:
+          name: liq-ssd-db
+          property: connectionString
+      - key: CORS_ORIGINS
+        value: https://liq-ssd-dashboard.onrender.com,http://localhost:5173
+      - key: COLLECTION_INTERVAL_SECONDS
+        value: "30"
+      - key: WS_BROADCAST_INTERVAL
+        value: "5"
+      - key: LOG_LEVEL
+        value: INFO
+
+  - type: web
+    name: liq-ssd-dashboard
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    envVars:
+      - key: NODE_VERSION
+        value: 20.18.0
+      - key: VITE_API_BASE_URL
+        fromService:
+          type: web
+          name: liq-ssd-api
+          envVarKey: RENDER_EXTERNAL_URL
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
