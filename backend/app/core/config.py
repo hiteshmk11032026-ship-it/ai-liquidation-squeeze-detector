@@ -86,6 +86,8 @@ class Settings(BaseSettings):
 
     # Optional public unauthenticated WebSocket liquidation feeds (Binance/Bybit)
     PUBLIC_LIQ_WS_ENABLED: bool = True
+    # Optional public unauthenticated WebSocket market-data fallback (Binance/Bybit)
+    PUBLIC_WS_MARKET_DATA_ENABLED: bool = True
 
     # Logging
     LOG_LEVEL: str = "INFO"

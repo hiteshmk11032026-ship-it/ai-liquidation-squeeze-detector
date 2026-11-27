@@ -120,8 +120,9 @@ def _build_exchange_status_list() -> List[ExchangeStatusResponse]:
     for name, adapter in market_collector.adapters.items():
         h = adapter.health
         cb_open = adapter.circuit_breaker.is_open
-        healthy = h.is_healthy and not cb_open
-        if h.last_success is None and h.total_requests == 0:
+        ws_live = market_collector.is_ws_fallback_healthy(name)
+        healthy = (h.is_healthy and not cb_open) or ws_live
+        if h.last_success is None and h.total_requests == 0 and not ws_live:
             ds = DataStatus.DELAYED
         elif healthy:
             ds = DataStatus.LIVE
@@ -365,6 +366,11 @@ async def get_klines(
         raw_candles = await cache_service.get_or_fetch(
             cache_key, lambda a=adapter: a.get_klines(sym, interval=interval, limit=limit)
         )
+        if not raw_candles:
+            rec = market_collector.get_cached_symbol(sym, exchange=cand).get(f"{sym}:{cand}")
+            cached_k = rec.get(f"klines_{interval}") if rec else None
+            if isinstance(cached_k, list) and cached_k:
+                raw_candles = cached_k[-limit:]
         if raw_candles:
             chosen_exchange = cand
             break

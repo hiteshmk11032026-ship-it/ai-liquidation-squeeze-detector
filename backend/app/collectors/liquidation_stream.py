@@ -24,7 +24,7 @@ from app.schemas.schemas import DataStatus
 
 logger = get_logger(__name__)
 
-BINANCE_LIQ_WS_URL = "wss://fstream.binance.com/ws/!forceOrder@arr"
+BINANCE_LIQ_WS_URL = "wss://fstream.binance.com/market/ws/!forceOrder@arr"
 BYBIT_LINEAR_WS_URL = "wss://stream.bybit.com/v5/public/linear"
 MAX_MEMORY_EVENTS_PER_SYMBOL = 500
 ROLLING_WINDOW_MINUTES = 30

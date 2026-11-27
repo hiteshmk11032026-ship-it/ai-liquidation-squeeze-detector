@@ -11,6 +11,8 @@ from sqlalchemy import delete, select
 
 from app.analytics.outcome_evaluator import normalize_utc
 from app.analytics.signals import generate_signals
+from app.collectors.binance_ws_collector import binance_ws_collector
+from app.collectors.bybit_ws_collector import bybit_ws_collector
 from app.collectors.liquidation_stream import liquidation_stream_manager
 from app.core.config import settings
 from app.core.logging_config import get_logger
@@ -67,6 +69,25 @@ class MarketCollector:
     def is_running(self) -> bool:
         return self._running
 
+    @staticmethod
+    def get_ws_collector(exchange: str) -> Optional[Any]:
+        """Return the WebSocket market-data fallback collector for an exchange, if any."""
+        ex = exchange.lower()
+        if ex == "binance":
+            return binance_ws_collector
+        if ex == "bybit":
+            return bybit_ws_collector
+        return None
+
+    def is_ws_fallback_healthy(self, exchange: str) -> bool:
+        """Return True if an exchange's WS market-data collector is connected and receiving fresh data."""
+        ws_col = self.get_ws_collector(exchange)
+        if ws_col is None:
+            return False
+        return ws_col.is_connected and ws_col.has_fresh_data(
+            max_age_seconds=settings.DATA_FRESHNESS_MAX_AGE_SECONDS
+        )
+
     def get_data_status(self, key_ts: Optional[datetime]) -> DataStatus:
         """Classify freshness based on age of last successful update."""
         if key_ts is None:
@@ -102,40 +123,61 @@ class MarketCollector:
         except Exception as exc:
             logger.error("[%s] Ticker error for %s: %s", adapter.name, symbol, exc)
 
+        # If REST endpoint is geo-blocked / circuit-broken after get_ticker, avoid 6 doomed REST sub-calls
+        rest_blocked = result["ticker"] is None and adapter.circuit_breaker.is_open
+
         price_hint = result["ticker"]["price"] if result["ticker"] else None
 
-        async def _safe(coro: Any, label: str) -> Any:
-            try:
-                return await coro
-            except Exception as exc:
-                logger.error("[%s] %s error for %s: %s", adapter.name, label, symbol, exc)
-                return None
+        if not rest_blocked:
+            async def _safe(coro: Any, label: str) -> Any:
+                try:
+                    return await coro
+                except Exception as exc:
+                    logger.error("[%s] %s error for %s: %s", adapter.name, label, symbol, exc)
+                    return None
 
-        oi_task = (
-            adapter.get_open_interest(symbol, price_hint=price_hint)
-            if isinstance(adapter, (BinanceAdapter, OKXAdapter))
-            else adapter.get_open_interest(symbol)
-        )
-        coros = [
-            _safe(oi_task, "OI"),
-            _safe(adapter.get_funding_rate(symbol), "Funding"),
-            _safe(adapter.get_recent_liquidations(symbol), "Liquidations"),
-            _safe(adapter.get_orderbook(symbol, depth=20), "Orderbook"),
-            _safe(adapter.get_klines(symbol, interval="15m", limit=24), "Klines15m"),
-            _safe(adapter.get_klines(symbol, interval="1h", limit=24), "Klines1h"),
-        ]
-        if isinstance(adapter, BinanceAdapter):
-            coros.append(_safe(adapter.get_taker_volume(symbol), "TakerVolume"))
+            oi_task = (
+                adapter.get_open_interest(symbol, price_hint=price_hint)
+                if isinstance(adapter, (BinanceAdapter, OKXAdapter))
+                else adapter.get_open_interest(symbol)
+            )
+            coros = [
+                _safe(oi_task, "OI"),
+                _safe(adapter.get_funding_rate(symbol), "Funding"),
+                _safe(adapter.get_recent_liquidations(symbol), "Liquidations"),
+                _safe(adapter.get_orderbook(symbol, depth=20), "Orderbook"),
+                _safe(adapter.get_klines(symbol, interval="15m", limit=24), "Klines15m"),
+                _safe(adapter.get_klines(symbol, interval="1h", limit=24), "Klines1h"),
+            ]
+            if isinstance(adapter, BinanceAdapter):
+                coros.append(_safe(adapter.get_taker_volume(symbol), "TakerVolume"))
 
-        gathered = await asyncio.gather(*coros)
-        result["open_interest"] = gathered[0]
-        result["funding"] = gathered[1]
-        result["liquidations"] = gathered[2]
-        result["orderbook"] = gathered[3]
-        result["klines_15m"] = gathered[4]
-        result["klines_1h"] = gathered[5]
-        if len(gathered) > 6:
-            result["taker_volume"] = gathered[6]
+            gathered = await asyncio.gather(*coros)
+            result["open_interest"] = gathered[0]
+            result["funding"] = gathered[1]
+            result["liquidations"] = gathered[2]
+            result["orderbook"] = gathered[3]
+            result["klines_15m"] = gathered[4]
+            result["klines_1h"] = gathered[5]
+            if len(gathered) > 6:
+                result["taker_volume"] = gathered[6]
+
+        # WebSocket fallback: seamlessly fill missing REST fields when WS stream is active & fresh
+        ws_col = self.get_ws_collector(adapter.name)
+        if ws_col is not None and ws_col.is_connected and ws_col.has_fresh_data(
+            symbol=symbol, max_age_seconds=settings.DATA_FRESHNESS_MAX_AGE_SECONDS
+        ):
+            ws_snap = ws_col.get_full_snapshot(symbol)
+            used_ws = False
+            for field in ("ticker", "open_interest", "funding", "orderbook", "klines_15m", "klines_1h"):
+                if result.get(field) is None and ws_snap.get(field) is not None:
+                    result[field] = ws_snap[field]
+                    used_ws = True
+            if used_ws and ws_snap.get("collected_at") is not None:
+                if rest_blocked or result["collected_at"] is None:
+                    result["collected_at"] = ws_snap["collected_at"]
+            if price_hint is None and result["ticker"]:
+                price_hint = result["ticker"].get("price")
 
         # Track genuine chronological Open Interest time-series per exchange:symbol
         oi_key = f"{symbol.upper()}:{adapter.name}"
@@ -430,7 +472,10 @@ class MarketCollector:
                     if status is None:
                         status = ExchangeStatus(exchange=name)
                         session.add(status)
-                    status.is_healthy = adapter.health.is_healthy and not adapter.circuit_breaker.is_open
+                    status.is_healthy = (
+                        (adapter.health.is_healthy and not adapter.circuit_breaker.is_open)
+                        or self.is_ws_fallback_healthy(name)
+                    )
                     status.last_success = adapter.health.last_success
                     status.last_failure = adapter.health.last_failure
                     status.last_error = adapter.health.last_error
@@ -502,6 +547,9 @@ class MarketCollector:
         taker_ratios: List[float] = []
         collected_times: List[datetime] = []
         reporting_sources: List[str] = []
+        funding_sources: List[str] = []
+        orderbook_sources: List[str] = []
+        liq_reported_sources: List[str] = []
 
         long_liqs_usd = 0.0
         short_liqs_usd = 0.0
@@ -540,10 +588,12 @@ class MarketCollector:
             funding = rec.get("funding")
             if funding and funding.get("funding_rate") is not None:
                 fundings.append(float(funding["funding_rate"]))
+                funding_sources.append(ex_name)
 
             ob = rec.get("orderbook")
             if ob and ob.get("imbalance_ratio") is not None:
                 imbalances.append(float(ob["imbalance_ratio"]))
+                orderbook_sources.append(ex_name)
                 if ob.get("spread") is not None:
                     spreads.append(float(ob["spread"]))
                 if ob.get("bid_total") is not None:
@@ -571,20 +621,24 @@ class MarketCollector:
                     oi_end_ts = max(oi_end_ts, p_end["timestamp"]) if oi_end_ts else p_end["timestamp"]
                     oi_sources.append(ex_name)
 
+            # Prefer the venue with the deepest canonical candle list (so full REST 24-bar history beats fresh 1-bar WS)
+            ex_klines_15m = rec.get("klines_15m")
             ex_klines_1h = rec.get("klines_1h")
-            if not klines_15m and isinstance(rec.get("klines_15m"), list):
-                klines_15m = rec["klines_15m"]
-            if not klines_1h and isinstance(ex_klines_1h, list):
+            if isinstance(ex_klines_15m, list) and len(ex_klines_15m) > len(klines_15m):
+                klines_15m = ex_klines_15m
+            if isinstance(ex_klines_1h, list) and len(ex_klines_1h) > len(klines_1h):
                 klines_1h = ex_klines_1h
 
             # Pair exchange 24h volume with SAME exchange 1h kline 24h baseline (FIX: no 2-ex vs 1-ex inflation)
+            # Exclude freshly started WS streams until >= 4 closed 1h bars exist (avoids tiny partial-bar baseline spikes)
             if isinstance(ex_klines_1h, list) and ticker and ticker.get("volume_24h") is not None:
-                c_qvols = [
-                    float(c["volume"]) * float(c["close"])
-                    for c in ex_klines_1h
-                    if c.get("volume") and c.get("close")
+                closed_bars = [
+                    c for c in ex_klines_1h
+                    if c.get("volume") and c.get("close") and c.get("is_closed", True)
                 ]
-                if c_qvols:
+                has_ws_marker = any("is_closed" in c for c in ex_klines_1h)
+                if (not has_ws_marker or len(closed_bars) >= 4) and closed_bars:
+                    c_qvols = [float(c["volume"]) * float(c["close"]) for c in closed_bars]
                     ex_base = (sum(c_qvols) / len(c_qvols)) * 24.0
                     if ex_base > 0:
                         matched_volumes.append(float(ticker["volume_24h"]))
@@ -597,6 +651,7 @@ class MarketCollector:
             liqs = rec.get("liquidations")
             if isinstance(liqs, list):
                 has_reported_liqs = True
+                liq_reported_sources.append(ex_name)
                 for lq in liqs:
                     val = float(lq.get("value_usd") or 0.0)
                     if str(lq.get("side")).upper() == "LONG":
@@ -651,14 +706,21 @@ class MarketCollector:
         elif prices or fundings or imbalances:
             data_status = DataStatus.LIVE
 
-        liq_sources = [
-            ex for ex in ("binance", "bybit") if liquidation_stream_manager.is_feed_connected(ex)
-        ]
+        liq_sources = sorted(
+            set(
+                liq_reported_sources
+                + [
+                    ex
+                    for ex in ("binance", "bybit")
+                    if (not ex_filter or ex_filter == ex) and liquidation_stream_manager.is_feed_connected(ex)
+                ]
+            )
+        )
         sources_map = {
             "price": ",".join(sorted(set(reporting_sources))) or "unavailable",
             "volume": ",".join(sorted(set(reporting_sources))) or "unavailable",
-            "funding": ",".join(sorted(set(reporting_sources))) or "unavailable",
-            "orderbook": ",".join(sorted(set(reporting_sources))) or "unavailable",
+            "funding": ",".join(sorted(set(funding_sources or reporting_sources))) or "unavailable",
+            "orderbook": ",".join(sorted(set(orderbook_sources or reporting_sources))) or "unavailable",
             "open_interest": ",".join(sorted(set(oi_sources))) or "insufficient_history",
             "liquidations": ",".join(liq_sources) if liq_sources else "unavailable",
         }
@@ -791,6 +853,12 @@ class MarketCollector:
         except Exception as exc:
             logger.debug("WS liquidation listener start skipped: %s", exc)
 
+        for ws_col in (binance_ws_collector, bybit_ws_collector):
+            try:
+                await ws_col.start()
+            except Exception as exc:
+                logger.debug("WS market-data collector start skipped: %s", exc)
+
         if warm_up:
             self._task = asyncio.create_task(self._loop(run_immediately=True))
         else:
@@ -826,6 +894,11 @@ class MarketCollector:
             await liquidation_stream_manager.stop()
         except Exception as exc:
             logger.debug("WS liquidation listener stop error: %s", exc)
+        for ws_col in (binance_ws_collector, bybit_ws_collector):
+            try:
+                await ws_col.stop()
+            except Exception as exc:
+                logger.debug("WS market-data collector stop error: %s", exc)
         for adapter in self._adapters.values():
             await adapter.close()
         logger.info("Market collector stopped")
