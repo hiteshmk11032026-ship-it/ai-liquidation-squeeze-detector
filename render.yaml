@@ -21,9 +21,9 @@ services:
           name: liq-ssd-db
           property: connectionString
       - key: CORS_ORIGINS
-        value: https://liq-ssd-dashboard.onrender.com,http://localhost:5173
+        value: https://liq-ssd-dashboard.onrender.com,https://ai-liquidation-squeeze-detector-f.onrender.com,http://localhost:5173
       - key: CORS_ORIGIN_REGEX
-        value: ^https://liq-ssd-dashboard(-[a-z0-9]+)?\.onrender\.com$
+        value: ^https://(liq-ssd-dashboard|ai-liquidation-squeeze-detector-f)(-[a-z0-9]+)?\.onrender\.com$
       - key: COLLECTION_INTERVAL_SECONDS
         value: "30"
       - key: WS_BROADCAST_INTERVAL
