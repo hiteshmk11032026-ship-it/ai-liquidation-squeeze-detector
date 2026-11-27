@@ -218,9 +218,11 @@ async def get_signal_history(
         if exchange:
             stmt = stmt.where(Signal.exchange == exchange.lower())
         if start:
-            stmt = stmt.where(Signal.timestamp >= start)
+            start_utc = start.astimezone(timezone.utc) if start.tzinfo else start.replace(tzinfo=timezone.utc)
+            stmt = stmt.where(Signal.timestamp >= start_utc)
         if end:
-            stmt = stmt.where(Signal.timestamp <= end)
+            end_utc = end.astimezone(timezone.utc) if end.tzinfo else end.replace(tzinfo=timezone.utc)
+            stmt = stmt.where(Signal.timestamp <= end_utc)
 
         count_result = await session.execute(
             select(func.count()).select_from(stmt.subquery())

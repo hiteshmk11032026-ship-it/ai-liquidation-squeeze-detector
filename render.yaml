@@ -22,10 +22,16 @@ services:
           property: connectionString
       - key: CORS_ORIGINS
         value: https://liq-ssd-dashboard.onrender.com,http://localhost:5173
+      - key: CORS_ORIGIN_REGEX
+        value: ^https://liq-ssd-dashboard(-[a-z0-9]+)?\.onrender\.com$
       - key: COLLECTION_INTERVAL_SECONDS
         value: "30"
       - key: WS_BROADCAST_INTERVAL
         value: "5"
+      - key: CACHE_TTL
+        value: "45"
+      - key: PUBLIC_LIQ_WS_ENABLED
+        value: "true"
       - key: LOG_LEVEL
         value: INFO
 

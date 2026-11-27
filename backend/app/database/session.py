@@ -64,17 +64,18 @@ async def _ensure_signal_extension_columns(conn) -> None:
             if col_name not in existing:
                 sync_conn.execute(text(f"ALTER TABLE signals ADD COLUMN {col_name} {col_type}"))
 
+        dt_type = "TIMESTAMP WITH TIME ZONE" if sync_conn.dialect.name == "postgresql" else "DATETIME"
         if "market_feature_observations" in insp.get_table_names():
             obs_existing = {col["name"] for col in insp.get_columns("market_feature_observations")}
             obs_additions = [
                 ("signal_strength", "FLOAT"),
                 ("original_parameters_json", "TEXT"),
-                ("candle_open_timestamp", "DATETIME"),
+                ("candle_open_timestamp", dt_type),
                 ("signal_direction", "VARCHAR(16)"),
                 ("eval_status", "VARCHAR(48)"),
                 ("outcome_diagnostic", "TEXT"),
                 ("outcome_source", "VARCHAR(48)"),
-                ("outcome_evaluated_at", "DATETIME"),
+                ("outcome_evaluated_at", dt_type),
             ]
             for col_name, col_type in obs_additions:
                 if col_name not in obs_existing:
@@ -87,7 +88,7 @@ async def _ensure_signal_extension_columns(conn) -> None:
             q_additions = [
                 ("eval_status", "VARCHAR(48)"),
                 ("outcome_diagnostic", "TEXT"),
-                ("outcome_evaluated_at", "DATETIME"),
+                ("outcome_evaluated_at", dt_type),
             ]
             for col_name, col_type in q_additions:
                 if col_name not in q_existing:
