@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.collectors.market_collector import market_collector
-from app.core.config import normalize_database_url
+from app.core.config import Settings, normalize_database_url
 from app.main import app
 from app.services.cache_service import cache_service
 
@@ -86,6 +86,33 @@ def test_normalize_database_url():
     assert normalize_database_url("postgres://u:p@host/db") == "postgresql+asyncpg://u:p@host/db"
     assert normalize_database_url("postgresql://u:p@host/db") == "postgresql+asyncpg://u:p@host/db"
     assert normalize_database_url("sqlite:///./data/test.db") == "sqlite+aiosqlite:///./data/test.db"
+
+
+def test_settings_env_parsing_csv_and_json(monkeypatch):
+    monkeypatch.setenv(
+        "CORS_ORIGINS",
+        "https://ai-liquidation-squeeze-detector-1.onrender.com/, http://localhost:5173 ",
+    )
+    monkeypatch.setenv("CORS_ORIGIN_REGEX", "  ")
+    monkeypatch.setenv("SUPPORTED_SYMBOLS", "btcusdt, ethusdt")
+    monkeypatch.setenv("SUPPORTED_EXCHANGES", '["BINANCE", "OKX"]')
+    monkeypatch.setenv("BACKTEST_CANDIDATE_THRESHOLDS", "55, 65, 75")
+
+    parsed = Settings(_env_file=None)
+    assert parsed.CORS_ORIGINS == [
+        "https://ai-liquidation-squeeze-detector-1.onrender.com",
+        "http://localhost:5173",
+    ]
+    assert parsed.CORS_ORIGIN_REGEX is None
+    assert parsed.SUPPORTED_SYMBOLS == ["BTCUSDT", "ETHUSDT"]
+    assert parsed.SUPPORTED_EXCHANGES == ["binance", "okx"]
+    assert parsed.BACKTEST_CANDIDATE_THRESHOLDS == [55, 65, 75]
+
+    monkeypatch.setenv("CORS_ORIGINS", '["https://example.onrender.com/"]')
+    monkeypatch.setenv("CORS_ORIGIN_REGEX", r"^https://example(-[a-z0-9]+)?\.onrender\.com$")
+    parsed_json = Settings(_env_file=None)
+    assert parsed_json.CORS_ORIGINS == ["https://example.onrender.com"]
+    assert parsed_json.CORS_ORIGIN_REGEX == r"^https://example(-[a-z0-9]+)?\.onrender\.com$"
 
 
 def test_rest_endpoints_and_csv_export():

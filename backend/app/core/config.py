@@ -2,11 +2,41 @@
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
-from typing import List, Optional
+from typing import Annotated, Any, Callable, List, Optional
 
 from pydantic import field_validator
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, NoDecode
+
+
+def _parse_list_env(
+    v: Any,
+    item_transform: Optional[Callable[[str], Any]] = None,
+) -> Any:
+    """Parse list settings from either comma-separated strings or JSON arrays."""
+    if isinstance(v, str):
+        cleaned = v.strip()
+        if not cleaned:
+            return []
+        if cleaned.startswith("["):
+            parsed = json.loads(cleaned)
+            items = parsed if isinstance(parsed, list) else [parsed]
+        else:
+            items = cleaned.split(",")
+    elif isinstance(v, (list, tuple, set)):
+        items = list(v)
+    else:
+        return v
+
+    result = []
+    for raw in items:
+        s = str(raw).strip()
+        if not s:
+            continue
+        result.append(item_transform(s) if item_transform else s)
+    return result
 
 
 def normalize_database_url(url: str) -> str:
@@ -27,8 +57,11 @@ class Settings(BaseSettings):
     # Database
     DATABASE_URL: str = "sqlite+aiosqlite:///./data/liq_ssd.db"
 
-    # CORS
-    CORS_ORIGINS: List[str] = ["http://localhost:3000", "http://localhost:5173"]
+    # CORS (NoDecode lets validators handle both CSV strings and JSON arrays)
+    CORS_ORIGINS: Annotated[List[str], NoDecode] = [
+        "http://localhost:3000",
+        "http://localhost:5173",
+    ]
     CORS_ORIGIN_REGEX: Optional[str] = None
 
     # Collection & Cache
@@ -74,8 +107,8 @@ class Settings(BaseSettings):
     # -----------------------------------------------------------------------
     # Historical Backtesting & Adaptive Threshold Discovery
     # -----------------------------------------------------------------------
-    BACKTEST_CANDIDATE_THRESHOLDS: List[int] = [50, 55, 60, 65, 70, 75, 80, 85, 90, 95]
-    BACKTEST_EVAL_WINDOWS_MINUTES: List[int] = [5, 15, 30, 60]
+    BACKTEST_CANDIDATE_THRESHOLDS: Annotated[List[int], NoDecode] = [50, 55, 60, 65, 70, 75, 80, 85, 90, 95]
+    BACKTEST_EVAL_WINDOWS_MINUTES: Annotated[List[int], NoDecode] = [5, 15, 30, 60]
     BACKTEST_TAKER_FEE_BPS: float = 5.0
     BACKTEST_SLIPPAGE_BPS: float = 5.0
     BACKTEST_SUCCESS_MIN_NET_RETURN_PCT: float = 0.50
@@ -93,14 +126,14 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
 
     # Supported symbols & exchanges
-    SUPPORTED_SYMBOLS: List[str] = [
+    SUPPORTED_SYMBOLS: Annotated[List[str], NoDecode] = [
         "BTCUSDT",
         "ETHUSDT",
         "SOLUSDT",
         "XRPUSDT",
         "BNBUSDT",
     ]
-    SUPPORTED_EXCHANGES: List[str] = ["binance", "bybit", "okx"]
+    SUPPORTED_EXCHANGES: Annotated[List[str], NoDecode] = ["binance", "bybit", "okx"]
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod
@@ -112,23 +145,33 @@ class Settings(BaseSettings):
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
     def parse_cors_origins(cls, v: object) -> object:
-        if isinstance(v, str):
-            return [origin.strip() for origin in v.split(",") if origin.strip()]
-        return v
+        return _parse_list_env(v, lambda s: s if s == "*" else s.rstrip("/"))
+
+    @field_validator("CORS_ORIGIN_REGEX", mode="before")
+    @classmethod
+    def parse_cors_origin_regex(cls, v: object) -> Optional[str]:
+        if v is None:
+            return None
+        s = str(v).strip()
+        if not s:
+            return None
+        re.compile(s)
+        return s
+
+    @field_validator("BACKTEST_CANDIDATE_THRESHOLDS", "BACKTEST_EVAL_WINDOWS_MINUTES", mode="before")
+    @classmethod
+    def parse_int_lists(cls, v: object) -> object:
+        return _parse_list_env(v, int)
 
     @field_validator("SUPPORTED_SYMBOLS", mode="before")
     @classmethod
     def parse_symbols(cls, v: object) -> object:
-        if isinstance(v, str):
-            return [s.strip().upper() for s in v.split(",") if s.strip()]
-        return v
+        return _parse_list_env(v, str.upper)
 
     @field_validator("SUPPORTED_EXCHANGES", mode="before")
     @classmethod
     def parse_exchanges(cls, v: object) -> object:
-        if isinstance(v, str):
-            return [e.strip().lower() for e in v.split(",") if e.strip()]
-        return v
+        return _parse_list_env(v, str.lower)
 
     def ensure_sqlite_dir(self) -> None:
         """Create parent directory for file-based SQLite databases."""
