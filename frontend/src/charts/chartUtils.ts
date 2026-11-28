@@ -1,15 +1,27 @@
 import type { CandlestickData, HistogramData, UTCTimestamp } from 'lightweight-charts';
 import type { CandleData, DataStatus } from '../types';
 
+export function parseUtcDate(ts: string | Date | null | undefined): Date | null {
+  if (!ts) return null;
+  if (ts instanceof Date) return Number.isNaN(ts.getTime()) ? null : ts;
+  const raw = String(ts).trim();
+  if (!raw) return null;
+  // SQLite-backed ORM rows omit timezone suffix; treat naive ISO datetimes as UTC
+  const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw);
+  const normalized = !hasTz && raw.includes('T') ? `${raw}Z` : raw;
+  const d = new Date(normalized);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
 export function toLightweightCandles(candles: CandleData[]): {
   bars: CandlestickData<UTCTimestamp>[];
   volumes: HistogramData<UTCTimestamp>[];
 } {
   const byTime = new Map<number, CandleData>();
   for (const c of candles) {
-    const ms = Date.parse(c.timestamp);
-    if (!Number.isFinite(ms)) continue;
-    const sec = Math.floor(ms / 1000);
+    const d = parseUtcDate(c.timestamp);
+    if (!d) continue;
+    const sec = Math.floor(d.getTime() / 1000);
     byTime.set(sec, c);
   }
 
@@ -81,16 +93,14 @@ export function formatFundingRate(rate: number | null | undefined): string {
 }
 
 export function formatShortTime(ts: string | Date | null | undefined): string {
-  if (!ts) return '—';
-  const d = typeof ts === 'string' ? new Date(ts) : ts;
-  if (Number.isNaN(d.getTime())) return '—';
+  const d = parseUtcDate(ts);
+  if (!d) return '—';
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
 export function formatShortDateTime(ts: string | null | undefined): string {
-  if (!ts) return '—';
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return '—';
+  const d = parseUtcDate(ts);
+  if (!d) return '—';
   return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${d.toLocaleTimeString([], {
     hour: '2-digit',
     minute: '2-digit',

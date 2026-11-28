@@ -81,6 +81,7 @@ class BinanceWSCollector:
             "orderbook": self.get_orderbook(sym),
             "klines_15m": self.get_klines(sym, "15m"),
             "klines_1h": self.get_klines(sym, "1h"),
+            "klines_4h": self.get_klines(sym, "4h"),
             "taker_volume": None,
             "collected_at": self._symbol_updated_at.get(sym) or self._last_message_at or datetime.now(timezone.utc),
             "_source": "websocket",
@@ -96,6 +97,7 @@ class BinanceWSCollector:
                     f"{s}@markPrice@1s",
                     f"{s}@kline_15m",
                     f"{s}@kline_1h",
+                    f"{s}@kline_4h",
                 ]
             )
         return f"{BINANCE_MARKET_WS_BASE}?streams={'/'.join(streams)}"

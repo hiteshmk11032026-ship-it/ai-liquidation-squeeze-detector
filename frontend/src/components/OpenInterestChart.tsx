@@ -13,7 +13,7 @@ import type {
   HistoryResponse,
   OpenInterestAggregateResponse,
 } from '../types';
-import { formatCompactUSD, formatShortTime } from '../charts/chartUtils';
+import { formatCompactUSD, formatShortTime, parseUtcDate } from '../charts/chartUtils';
 import StatusBadge from './StatusBadge';
 
 interface OpenInterestChartProps {
@@ -30,32 +30,54 @@ export const OpenInterestChart: React.FC<OpenInterestChartProps> = ({
   priceChangePct,
 }) => {
   const { series, oiDeltaPct } = useMemo(() => {
-    const pts = (history?.data ?? []).filter((d) => d.open_interest_value !== null);
-    // Group by timestamp rounding to minute so multi-exchange rows sum cleanly
-    const byTs = new Map<string, { ts: string; totalOiUsd: number; price: number }>();
+    const pts = (history?.data ?? []).filter(
+      (d) => d.open_interest_value !== null && d.open_interest_value > 0
+    );
+    // Bucket chronologically (1-min intervals) & track per-exchange latest so `:59s`/`:00s` splits don't create half-sums
+    const buckets = new Map<number, { ts: string; byEx: Map<string, number>; price: number }>();
+    const activeExchanges = new Set<string>();
+
     for (const p of pts) {
-      if (!p.timestamp || !p.open_interest_value) continue;
-      const d = new Date(p.timestamp);
-      const key = `${d.getHours().toString().padStart(2, '0')}:${d
+      const d = parseUtcDate(p.timestamp);
+      if (!d || !p.open_interest_value) continue;
+      const exKey = p.exchange || 'agg';
+      activeExchanges.add(exKey);
+      const bucketMin = Math.floor(d.getTime() / 60000);
+      const label = `${d.getHours().toString().padStart(2, '0')}:${d
         .getMinutes()
         .toString()
         .padStart(2, '0')}`;
-      const existing = byTs.get(key);
+      const existing = buckets.get(bucketMin);
       if (existing) {
-        existing.totalOiUsd += p.open_interest_value;
+        existing.byEx.set(exKey, p.open_interest_value);
+        if (p.price) existing.price = p.price;
       } else {
-        byTs.set(key, {
-          ts: key,
-          totalOiUsd: p.open_interest_value,
-          price: p.price ?? 0,
-        });
+        const byEx = new Map<string, number>();
+        byEx.set(exKey, p.open_interest_value);
+        buckets.set(bucketMin, { ts: label, byEx, price: p.price ?? 0 });
       }
     }
-    const list = Array.from(byTs.values()).slice(-30);
+
+    const sortedMins = Array.from(buckets.keys()).sort((a, b) => a - b);
+    const allPts: { ts: string; totalOiUsd: number; price: number; venues: number }[] = [];
+    const rollingEx = new Map<string, number>();
+
+    for (const m of sortedMins) {
+      const b = buckets.get(m)!;
+      b.byEx.forEach((val, exKey) => rollingEx.set(exKey, val));
+      let sum = 0;
+      rollingEx.forEach((val) => {
+        sum += val;
+      });
+      allPts.push({ ts: b.ts, totalOiUsd: sum, price: b.price, venues: rollingEx.size });
+    }
+
+    const expectedVenues = Math.max(1, activeExchanges.size);
+    const fullVenuePts = allPts.filter((item) => item.venues >= expectedVenues);
+    const list = (fullVenuePts.length >= 2 ? fullVenuePts : allPts).slice(-30);
     let delta: number | null = null;
     if (list.length >= 2 && list[0].totalOiUsd > 0) {
-      delta =
-        ((list[list.length - 1].totalOiUsd - list[0].totalOiUsd) / list[0].totalOiUsd) * 100;
+      delta = ((list[list.length - 1].totalOiUsd - list[0].totalOiUsd) / list[0].totalOiUsd) * 100;
     }
     return { series: list, oiDeltaPct: delta };
   }, [history]);
@@ -151,10 +173,12 @@ export const OpenInterestChart: React.FC<OpenInterestChartProps> = ({
                   minTickGap={16}
                 />
                 <YAxis
+                  domain={['auto', 'auto']}
                   tick={{ fill: '#64748b', fontSize: 10 }}
                   axisLine={false}
                   tickLine={false}
-                  tickFormatter={(v: number) => `$${(v / 1e9).toFixed(1)}B`}
+                  width={56}
+                  tickFormatter={(v: number) => formatCompactUSD(v)}
                 />
                 <Tooltip
                   formatter={(value: number) => [formatCompactUSD(value), 'Total OI (USD)']}

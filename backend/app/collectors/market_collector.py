@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Any, Deque, Dict, List, Optional
@@ -34,6 +35,9 @@ from app.services.cache_service import cache_service
 
 logger = get_logger(__name__)
 
+GEO_BLOCK_ERRORS = ("HTTP 451", "Forbidden (403)")
+GEO_BLOCK_COOLDOWN_SECONDS = 1800.0
+
 
 class MarketCollector:
     """Concurrent data collector across Binance, Bybit, and OKX."""
@@ -47,6 +51,8 @@ class MarketCollector:
         self._oi_series: Dict[str, Deque[Dict[str, Any]]] = defaultdict(lambda: deque(maxlen=64))
         self._last_cycle_at: Optional[datetime] = None
         self._cycle_count: int = 0
+        self._geo_block_probe_after: Dict[str, float] = {}
+        self._rest_probe_locks: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._init_adapters()
 
     def _init_adapters(self) -> None:
@@ -88,6 +94,24 @@ class MarketCollector:
             max_age_seconds=settings.DATA_FRESHNESS_MAX_AGE_SECONDS
         )
 
+    def is_rest_geo_blocked(self, exchange: str) -> bool:
+        """Return True if an exchange adapter hit an IP geo-restriction (HTTP 451 / 403)."""
+        ad = self._adapters.get(exchange.lower())
+        return bool(ad and ad.health.last_error in GEO_BLOCK_ERRORS)
+
+    def should_skip_rest(self, exchange: str) -> bool:
+        """Return True when REST calls should be skipped in favor of active WS fallback."""
+        ex = exchange.lower()
+        ad = self._adapters.get(ex)
+        if not ad:
+            return False
+        if ad.circuit_breaker.is_open:
+            return True
+        probe_after = self._geo_block_probe_after.get(ex, 0.0)
+        if time.monotonic() < probe_after and settings.PUBLIC_WS_MARKET_DATA_ENABLED:
+            return True
+        return False
+
     def get_data_status(self, key_ts: Optional[datetime]) -> DataStatus:
         """Classify freshness based on age of last successful update."""
         if key_ts is None:
@@ -114,17 +138,40 @@ class MarketCollector:
             "orderbook": None,
             "klines_15m": None,
             "klines_1h": None,
+            "klines_4h": None,
             "taker_volume": None,
             "collected_at": datetime.now(timezone.utc),
         }
 
-        try:
-            result["ticker"] = await adapter.get_ticker(symbol)
-        except Exception as exc:
-            logger.error("[%s] Ticker error for %s: %s", adapter.name, symbol, exc)
+        rest_blocked = self.should_skip_rest(adapter.name)
+        if not rest_blocked:
+            # Serialize REST attempts when not yet proven healthy / geo-blocked so 5 symbols don't stampede errors
+            needs_probe_guard = adapter.health.last_success is None or self.is_rest_geo_blocked(
+                adapter.name
+            )
+            try:
+                if needs_probe_guard:
+                    async with self._rest_probe_locks[adapter.name]:
+                        if self.should_skip_rest(adapter.name):
+                            rest_blocked = True
+                        else:
+                            result["ticker"] = await adapter.get_ticker(symbol)
+                else:
+                    result["ticker"] = await adapter.get_ticker(symbol)
+            except Exception as exc:
+                logger.error("[%s] Ticker error for %s: %s", adapter.name, symbol, exc)
 
-        # If REST endpoint is geo-blocked / circuit-broken after get_ticker, avoid 6 doomed REST sub-calls
-        rest_blocked = result["ticker"] is None and adapter.circuit_breaker.is_open
+            if result["ticker"] is None:
+                if (
+                    adapter.health.last_error in GEO_BLOCK_ERRORS
+                    and settings.PUBLIC_WS_MARKET_DATA_ENABLED
+                ):
+                    self._geo_block_probe_after[adapter.name] = (
+                        time.monotonic() + GEO_BLOCK_COOLDOWN_SECONDS
+                    )
+                    rest_blocked = True
+                elif adapter.circuit_breaker.is_open:
+                    rest_blocked = True
 
         price_hint = result["ticker"]["price"] if result["ticker"] else None
 
@@ -169,7 +216,15 @@ class MarketCollector:
         ):
             ws_snap = ws_col.get_full_snapshot(symbol)
             used_ws = False
-            for field in ("ticker", "open_interest", "funding", "orderbook", "klines_15m", "klines_1h"):
+            for field in (
+                "ticker",
+                "open_interest",
+                "funding",
+                "orderbook",
+                "klines_15m",
+                "klines_1h",
+                "klines_4h",
+            ):
                 if result.get(field) is None and ws_snap.get(field) is not None:
                     result[field] = ws_snap[field]
                     used_ws = True
@@ -184,7 +239,7 @@ class MarketCollector:
         if (
             len(self._oi_series[oi_key]) < 2
             and hasattr(adapter, "get_open_interest_history")
-            and not adapter.circuit_breaker.is_open
+            and not self.should_skip_rest(adapter.name)
         ):
             try:
                 if isinstance(adapter, BinanceAdapter):

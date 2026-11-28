@@ -543,29 +543,39 @@ def evaluate_observation_forward_outcome(
 async def _fetch_exchange_candles_for_symbols(
     symbols: Sequence[str], limit_15m: int = 500
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Fetch closed historical 15m candles per symbol from Binance/Bybit adapters if healthy."""
+    """Fetch closed historical 15m candles per symbol from healthy exchange adapters (Binance -> Bybit -> OKX)."""
     from app.collectors.market_collector import market_collector
 
     candles_map: Dict[str, List[Dict[str, Any]]] = {}
     try:
-        binance = market_collector.adapters.get("binance")
-        bybit = market_collector.adapters.get("bybit")
+        adapters = [
+            ("binance", market_collector.adapters.get("binance"), limit_15m),
+            ("bybit", market_collector.adapters.get("bybit"), min(1000, limit_15m)),
+            ("okx", market_collector.adapters.get("okx"), min(300, limit_15m)),
+        ]
     except Exception:
         logger.debug("[backfill] Could not access exchange adapters; skipping REST candle fetch.")
         return candles_map
 
     for sym in symbols:
         raw: Optional[List[Dict[str, Any]]] = None
-        if binance is not None:
+        for name, adapter, req_limit in adapters:
+            if adapter is None or market_collector.should_skip_rest(name):
+                continue
             try:
-                raw = await binance.get_klines(sym, interval="15m", limit=limit_15m)
+                raw = await adapter.get_klines(sym, interval="15m", limit=req_limit)
             except Exception as exc:
-                logger.debug("[backfill] Binance klines failed for %s: %s", sym, exc)
-        if not raw and bybit is not None:
-            try:
-                raw = await bybit.get_klines(sym, interval="15m", limit=min(1000, limit_15m))
-            except Exception as exc:
-                logger.debug("[backfill] Bybit klines failed for %s: %s", sym, exc)
+                logger.debug("[backfill] %s klines failed for %s: %s", name, sym, exc)
+            if raw:
+                break
+        if not raw:
+            # Final fallback to in-memory WS/collector cache if REST is unavailable everywhere
+            for name in ("okx", "bybit", "binance"):
+                rec = market_collector.get_cached_symbol(sym, exchange=name).get(f"{sym.upper()}:{name}")
+                cached_k = rec.get("klines_15m") if rec else None
+                if isinstance(cached_k, list) and cached_k:
+                    raw = list(cached_k)
+                    break
         if raw:
             candles_map[sym.upper()] = raw
     return candles_map

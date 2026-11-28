@@ -52,6 +52,9 @@ export interface ExchangeStatusResponse extends BaseResponse {
   total_requests: number;
   total_errors: number;
   avg_response_ms: number | null;
+  transport_mode?: string;
+  ws_fallback_active?: boolean;
+  rest_blocked?: boolean;
 }
 
 export interface ExchangeListResponse extends BaseResponse {

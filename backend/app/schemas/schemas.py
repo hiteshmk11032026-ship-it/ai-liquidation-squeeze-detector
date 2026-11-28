@@ -103,6 +103,9 @@ class ExchangeStatusResponse(BaseResponse):
     total_requests: int = 0
     total_errors: int = 0
     avg_response_ms: Optional[float] = None
+    transport_mode: str = "REST"
+    ws_fallback_active: bool = False
+    rest_blocked: bool = False
 
 
 class ExchangeListResponse(BaseResponse):

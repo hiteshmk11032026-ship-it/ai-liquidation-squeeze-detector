@@ -32,6 +32,7 @@ import {
   runThresholdOptimization,
 } from '../services/api';
 import type { AppSettings, KlinesResponse, LiveSqueezeParameters } from '../types';
+import { parseUtcDate } from '../charts/chartUtils';
 import Sidebar, { NAV_ITEMS } from '../components/Sidebar';
 import Header from '../components/Header';
 import LiveSignal from '../components/LiveSignal';
@@ -527,7 +528,7 @@ export const Dashboard: React.FC = () => {
   };
 
   const activeOverviewItem = overview?.markets.find((m) => m.symbol === selectedSymbol);
-  const effectiveUpdate = lastUpdate || (overview?.timestamp ? new Date(overview.timestamp) : null);
+  const effectiveUpdate = lastUpdate || (overview?.timestamp ? parseUtcDate(overview.timestamp) : null);
 
   return (
     <div className="terminal-grid-bg flex min-h-screen w-full bg-[#0b0f17] text-slate-100">

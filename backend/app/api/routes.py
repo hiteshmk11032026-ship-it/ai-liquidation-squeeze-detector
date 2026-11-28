@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import csv
 import io
 import math
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import (
     APIRouter,
@@ -23,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.assistant import explain_market
 from app.analytics.backtesting import backtest_coordinator
 from app.analytics.ml_experimental import evaluate_experimental_model
-from app.analytics.outcome_evaluator import backfill_observation_outcomes
+from app.analytics.outcome_evaluator import backfill_observation_outcomes, normalize_utc
 from app.analytics.parameter_optimizer import parameter_optimizer
 from app.analytics.pressure import analyze_pressure
 from app.analytics.signals import get_signal_history
@@ -121,7 +122,18 @@ def _build_exchange_status_list() -> List[ExchangeStatusResponse]:
         h = adapter.health
         cb_open = adapter.circuit_breaker.is_open
         ws_live = market_collector.is_ws_fallback_healthy(name)
+        rest_blocked = bool(cb_open or market_collector.is_rest_geo_blocked(name))
         healthy = (h.is_healthy and not cb_open) or ws_live
+        ws_fallback_active = bool(ws_live and (rest_blocked or not h.is_healthy))
+        if ws_fallback_active:
+            transport_mode = "WS_FALLBACK"
+        elif h.is_healthy and not cb_open and h.last_success is not None:
+            transport_mode = "REST"
+        elif healthy:
+            transport_mode = "REST"
+        else:
+            transport_mode = "UNAVAILABLE"
+
         if h.last_success is None and h.total_requests == 0 and not ws_live:
             ds = DataStatus.DELAYED
         elif healthy:
@@ -140,6 +152,9 @@ def _build_exchange_status_list() -> List[ExchangeStatusResponse]:
                 total_requests=h.total_requests,
                 total_errors=h.total_errors,
                 avg_response_ms=h.avg_response_ms,
+                transport_mode=transport_mode,
+                ws_fallback_active=ws_fallback_active,
+                rest_blocked=rest_blocked,
                 data_status=ds,
             )
         )
@@ -191,8 +206,13 @@ async def get_overview() -> MarketOverviewResponse:
 
         if reporting > 0:
             any_live = True
-            ts_list = [r.get("collected_at") for r in records.values() if r.get("ticker")]
-            latest_ts = max(ts_list) if ts_list else None
+            ts_list = [
+                normalize_utc(r.get("collected_at"))
+                for r in records.values()
+                if r.get("ticker")
+            ]
+            valid_ts = [t for t in ts_list if t is not None]
+            latest_ts = max(valid_ts) if valid_ts else None
             ds = market_collector.get_data_status(latest_ts)
         else:
             ds = DataStatus.UNAVAILABLE
@@ -304,13 +324,19 @@ async def get_orderbook(
         raise HTTPException(status_code=404, detail=f"Exchange adapter '{ex}' not configured")
 
     cache_key = f"orderbook:{sym}:{ex}:{depth}"
-    ob = await cache_service.get_or_fetch(
-        cache_key, lambda: adapter.get_orderbook(sym, depth=depth)
-    )
+    ob = None
+    if not market_collector.should_skip_rest(ex):
+        ob = await cache_service.get_or_fetch(
+            cache_key, lambda: adapter.get_orderbook(sym, depth=depth)
+        )
     if ob is None:
-        # Fallback to collector cache if present
+        # Fallback to collector/WS cache if REST skipped or failed
         rec = market_collector.get_cached_symbol(sym, exchange=ex).get(f"{sym}:{ex}")
         ob = rec.get("orderbook") if rec else None
+        if ob is None:
+            ws_col = market_collector.get_ws_collector(ex)
+            if ws_col is not None:
+                ob = ws_col.get_orderbook(sym)
 
     if ob is None:
         return OrderBookResponse(
@@ -350,10 +376,16 @@ async def get_klines(
         for name in settings.SUPPORTED_EXCHANGES
         if name in market_collector.adapters
     ]
-    # Order healthy adapters first when exchange=None
+    # Order REST-healthy adapters first when exchange=None (prevents wasted blocked REST attempts)
     if ex is None:
         candidates.sort(
-            key=lambda n: not market_collector.adapters[n].health.is_healthy
+            key=lambda n: (
+                market_collector.should_skip_rest(n),
+                not (
+                    market_collector.adapters[n].health.is_healthy
+                    and not market_collector.adapters[n].circuit_breaker.is_open
+                ),
+            )
         )
 
     raw_candles = None
@@ -363,14 +395,20 @@ async def get_klines(
         if not adapter:
             continue
         cache_key = f"klines:{sym}:{cand}:{interval}:{limit}"
-        raw_candles = await cache_service.get_or_fetch(
-            cache_key, lambda a=adapter: a.get_klines(sym, interval=interval, limit=limit)
-        )
+        if not market_collector.should_skip_rest(cand):
+            raw_candles = await cache_service.get_or_fetch(
+                cache_key, lambda a=adapter: a.get_klines(sym, interval=interval, limit=limit)
+            )
         if not raw_candles:
             rec = market_collector.get_cached_symbol(sym, exchange=cand).get(f"{sym}:{cand}")
             cached_k = rec.get(f"klines_{interval}") if rec else None
             if isinstance(cached_k, list) and cached_k:
                 raw_candles = cached_k[-limit:]
+            else:
+                ws_col = market_collector.get_ws_collector(cand)
+                ws_k = ws_col.get_klines(sym, interval=interval) if ws_col is not None else None
+                if isinstance(ws_k, list) and ws_k:
+                    raw_candles = ws_k[-limit:]
         if raw_candles:
             chosen_exchange = cand
             break
@@ -883,27 +921,78 @@ async def get_history(
     )
     snapshots = snap_res.scalars().all()
 
-    # Fetch matching recent OI & funding maps
-    oi_stmt = select(OpenInterestHistory).where(OpenInterestHistory.symbol == sym)
-    fr_stmt = select(FundingHistory).where(FundingHistory.symbol == sym)
-    if ex:
-        oi_stmt = oi_stmt.where(OpenInterestHistory.exchange == ex)
-        fr_stmt = fr_stmt.where(FundingHistory.exchange == ex)
+    # Match each snapshot chronologically to its nearest OI & funding row within the same cycle
+    oi_series: Dict[str, Tuple[List[float], List[OpenInterestHistory]]] = {}
+    fr_series: Dict[str, Tuple[List[float], List[FundingHistory]]] = {}
 
-    oi_rows = (
-        await db.execute(oi_stmt.order_by(desc(OpenInterestHistory.timestamp)).limit(size))
-    ).scalars().all()
-    fr_rows = (
-        await db.execute(fr_stmt.order_by(desc(FundingHistory.timestamp)).limit(size))
-    ).scalars().all()
+    if snapshots:
+        ordered_snaps = list(reversed(snapshots))
+        snap_times = [normalize_utc(s.timestamp) for s in ordered_snaps]
+        valid_times = [t for t in snap_times if t is not None]
+        if valid_times:
+            t_min = min(valid_times) - timedelta(seconds=120)
+            t_max = max(valid_times) + timedelta(seconds=120)
 
-    oi_by_ex = {r.exchange: r for r in reversed(oi_rows)}
-    fr_by_ex = {r.exchange: r for r in reversed(fr_rows)}
+            oi_stmt = select(OpenInterestHistory).where(
+                OpenInterestHistory.symbol == sym,
+                OpenInterestHistory.timestamp >= t_min,
+                OpenInterestHistory.timestamp <= t_max,
+            )
+            fr_stmt = select(FundingHistory).where(
+                FundingHistory.symbol == sym,
+                FundingHistory.timestamp >= t_min,
+                FundingHistory.timestamp <= t_max,
+            )
+            if ex:
+                oi_stmt = oi_stmt.where(OpenInterestHistory.exchange == ex)
+                fr_stmt = fr_stmt.where(FundingHistory.exchange == ex)
+
+            oi_rows = (
+                await db.execute(oi_stmt.order_by(OpenInterestHistory.timestamp))
+            ).scalars().all()
+            fr_rows = (
+                await db.execute(fr_stmt.order_by(FundingHistory.timestamp))
+            ).scalars().all()
+
+            for r in oi_rows:
+                rt = normalize_utc(r.timestamp)
+                if rt is not None:
+                    ts_list, row_list = oi_series.setdefault(r.exchange, ([], []))
+                    ts_list.append(rt.timestamp())
+                    row_list.append(r)
+
+            for r in fr_rows:
+                rt = normalize_utc(r.timestamp)
+                if rt is not None:
+                    ts_list, row_list = fr_series.setdefault(r.exchange, ([], []))
+                    ts_list.append(rt.timestamp())
+                    row_list.append(r)
+    else:
+        ordered_snaps = []
+
+    def _nearest_row(series_map: Dict[str, Tuple[List[float], List[Any]]], exchange_name: str, snap_ts: Optional[datetime], max_sec: float = 120.0) -> Optional[Any]:
+        if snap_ts is None or exchange_name not in series_map:
+            return None
+        ts_list, row_list = series_map[exchange_name]
+        if not ts_list:
+            return None
+        target = snap_ts.timestamp()
+        idx = bisect_left(ts_list, target)
+        best_row = None
+        best_diff = max_sec + 1.0
+        for cand_idx in (idx - 1, idx):
+            if 0 <= cand_idx < len(ts_list):
+                diff = abs(ts_list[cand_idx] - target)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_row = row_list[cand_idx]
+        return best_row if best_diff <= max_sec else None
 
     points: List[HistoryPointResponse] = []
-    for s in reversed(snapshots):
-        oi_row = oi_by_ex.get(s.exchange)
-        fr_row = fr_by_ex.get(s.exchange)
+    for s in ordered_snaps:
+        s_utc = normalize_utc(s.timestamp)
+        oi_row = _nearest_row(oi_series, s.exchange, s_utc)
+        fr_row = _nearest_row(fr_series, s.exchange, s_utc)
         points.append(
             HistoryPointResponse(
                 timestamp=s.timestamp,
@@ -1013,7 +1102,7 @@ async def get_data_health() -> DataHealthResponse:
     for sym in settings.SUPPORTED_SYMBOLS:
         for ex in settings.SUPPORTED_EXCHANGES:
             rec = all_data.get(f"{sym}:{ex}", {})
-            collected_at = rec.get("collected_at")
+            collected_at = normalize_utc(rec.get("collected_at"))
             age = (
                 round((now - collected_at).total_seconds(), 1)
                 if isinstance(collected_at, datetime)

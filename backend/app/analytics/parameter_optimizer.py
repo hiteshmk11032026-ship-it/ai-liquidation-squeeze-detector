@@ -1911,6 +1911,7 @@ class ParameterOptimizationCoordinator:
         adapters = market_collector.adapters
         binance = adapters.get("binance")
         bybit = adapters.get("bybit")
+        okx = adapters.get("okx")
 
         for sym in syms:
             await asyncio.sleep(0)
@@ -1919,26 +1920,36 @@ class ParameterOptimizationCoordinator:
             fund_pts = None
             src_ex = "binance"
 
-            if binance is not None:
+            if binance is not None and not market_collector.should_skip_rest("binance"):
                 try:
                     klines = await binance.get_klines(sym, interval="15m", limit=limit_15m)
-                    oi_pts = await binance.get_open_interest_history(sym, period="15m", limit=limit_15m)
-                    fund_pts = await binance.get_funding_history(sym, limit=200)
+                    if klines:
+                        oi_pts = await binance.get_open_interest_history(sym, period="15m", limit=limit_15m)
+                        fund_pts = await binance.get_funding_history(sym, limit=200)
                 except Exception as exc:
                     errors.append(f"{sym}:binance:{exc}")
 
-            if (not klines or not oi_pts) and bybit is not None:
+            if (not klines or not oi_pts) and bybit is not None and not market_collector.should_skip_rest("bybit"):
                 try:
                     src_ex = "bybit"
                     if not klines:
                         klines = await bybit.get_klines(sym, interval="15m", limit=min(1000, limit_15m))
-                    if not oi_pts:
-                        hint = klines[-1]["close"] if klines else None
-                        oi_pts = await bybit.get_open_interest_history(sym, period="15m", limit=min(200, limit_15m), price_hint=hint)
-                    if not fund_pts:
+                    if klines and not oi_pts:
+                        hint = klines[-1]["close"]
+                        oi_pts = await bybit.get_open_interest_history(sym, interval="15min", limit=min(200, limit_15m), price_hint=hint)
+                    if klines and not fund_pts:
                         fund_pts = await bybit.get_funding_history(sym, limit=200)
                 except Exception as exc:
                     errors.append(f"{sym}:bybit:{exc}")
+
+            if not klines and okx is not None and not market_collector.should_skip_rest("okx"):
+                try:
+                    src_ex = "okx"
+                    klines = await okx.get_klines(sym, interval="15m", limit=min(300, limit_15m))
+                    if klines and not fund_pts and hasattr(okx, "get_funding_history"):
+                        fund_pts = await okx.get_funding_history(sym, limit=100)
+                except Exception as exc:
+                    errors.append(f"{sym}:okx:{exc}")
 
             if not klines:
                 continue

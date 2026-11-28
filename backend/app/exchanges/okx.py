@@ -164,6 +164,38 @@ class OKXAdapter(ExchangeAdapter):
             logger.error("[okx] Failed to parse funding for %s: %s", symbol, exc)
             return None
 
+    async def get_funding_history(
+        self, symbol: str, limit: int = 100
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Fetch settled historical funding rates from OKX V5 public endpoint (optional)."""
+        mapped = self.map_symbol(symbol)
+        data = await self._request(
+            "GET",
+            f"{BASE_URL}/public/funding-rate-history",
+            params={"instId": mapped, "limit": str(min(100, max(1, limit)))},
+            optional=True,
+        )
+        items = self._extract_data(data)
+        if not items:
+            return None
+        points: List[Dict[str, Any]] = []
+        for item in items:
+            try:
+                points.append(
+                    {
+                        "symbol": symbol.upper(),
+                        "exchange": self.name,
+                        "funding_rate": float(item["fundingRate"]),
+                        "timestamp": datetime.fromtimestamp(
+                            int(item["fundingTime"]) / 1000, tz=timezone.utc
+                        ),
+                    }
+                )
+            except (ValueError, TypeError, KeyError):
+                continue
+        points.sort(key=lambda p: p["timestamp"])
+        return points
+
     async def get_recent_liquidations(self, symbol: str) -> Optional[List[Dict[str, Any]]]:
         mapped = self.map_symbol(symbol)
         # OKX /public/liquidation-orders expects uly (e.g. BTC-USDT) or instId

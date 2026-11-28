@@ -86,6 +86,7 @@ class BybitWSCollector:
             "orderbook": self.get_orderbook(sym),
             "klines_15m": self.get_klines(sym, "15m"),
             "klines_1h": self.get_klines(sym, "1h"),
+            "klines_4h": self.get_klines(sym, "4h"),
             "taker_volume": None,
             "collected_at": self._symbol_updated_at.get(sym) or self._last_message_at or datetime.now(timezone.utc),
             "_source": "websocket",
@@ -286,6 +287,7 @@ class BybitWSCollector:
                     f"orderbook.50.{sym}",
                     f"kline.15.{sym}",
                     f"kline.60.{sym}",
+                    f"kline.240.{sym}",
                 ]
             )
 

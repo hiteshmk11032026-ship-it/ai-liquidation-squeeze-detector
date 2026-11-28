@@ -17,6 +17,7 @@ import type {
   FullOptimizationReport,
   LiveSqueezeParameters,
 } from '../types';
+import { parseUtcDate } from '../charts/chartUtils';
 
 interface OptimizationCenterProps {
   report: FullOptimizationReport | null;
@@ -50,8 +51,8 @@ const fmtSignedPct = (v: number | null | undefined, digits = 2): string =>
 
 const fmtUtcShort = (iso: string | null | undefined): string => {
   if (!iso) return 'Never';
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? String(iso) : d.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+  const d = parseUtcDate(iso);
+  return !d ? String(iso) : d.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 };
 
 const statusBadgeClass = (status: string): string => {

@@ -11,6 +11,7 @@ import {
   YAxis,
 } from 'recharts';
 import type { KlinesResponse } from '../types';
+import { parseUtcDate } from '../charts/chartUtils';
 import StatusBadge from './StatusBadge';
 
 interface MomentumChartProps {
@@ -27,9 +28,9 @@ export const MomentumChart: React.FC<MomentumChartProps> = ({ symbol, klines }) 
       const refClose = arr[lookbackIdx].close;
       const momPct = refClose > 0 ? ((c.close - refClose) / refClose) * 100 : 0;
       const rangePct = c.close > 0 ? ((c.high - c.low) / c.close) * 100 : 0;
-      const d = new Date(c.timestamp);
+      const d = parseUtcDate(c.timestamp);
       return {
-        time: Number.isNaN(d.getTime())
+        time: !d
           ? ''
           : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         momentumPct: Number(momPct.toFixed(3)),

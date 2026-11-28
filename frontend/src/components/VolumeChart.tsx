@@ -10,6 +10,7 @@ import {
   YAxis,
 } from 'recharts';
 import type { KlinesResponse } from '../types';
+import { parseUtcDate } from '../charts/chartUtils';
 import StatusBadge from './StatusBadge';
 
 interface VolumeChartProps {
@@ -24,8 +25,8 @@ export const VolumeChart: React.FC<VolumeChartProps> = ({ symbol, klines }) => {
       (c) => c.taker_buy_volume !== null && c.taker_sell_volume !== null
     );
     const mapped = candles.map((c) => {
-      const d = new Date(c.timestamp);
-      const label = Number.isNaN(d.getTime())
+      const d = parseUtcDate(c.timestamp);
+      const label = !d
         ? ''
         : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       return {
